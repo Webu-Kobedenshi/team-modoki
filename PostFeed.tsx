@@ -1,27 +1,35 @@
+import { decode } from 'base64-arraybuffer';
+import * as ImagePicker from 'expo-image-picker';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AccessibilityInfo, Alert, Animated, FlatList, Image, Pressable, StyleSheet, Text, View } from 'react-native';
+import { AccessibilityInfo, Alert, Animated, AppState, FlatList, Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import PostComposer from './PostComposer';
+import { postPhotoBucket, postPhotoUrl } from './supabase';
 import { Action, colors, typography } from './ui';
+
+const postColumns = 'id, author_id, photo_path, body, created_at, post_likes(user_id)';
 
 type Post = {
   id: string;
   author_id: string;
-  photo: string;
+  photo_path: string | null;
   body: string;
   created_at: string;
   post_likes: { user_id: string }[];
 };
 
-export default function PostFeed({ client, userId, busy, error, onExit }: {
+export default function PostFeed({ client, userId, accessToken, busy, error, onExit }: {
   client: SupabaseClient;
   userId: string;
+  accessToken: string;
   busy: boolean;
   error: string;
   onExit: () => void;
 }) {
   const [posts, setPosts] = useState<Post[]>([]);
   const [composing, setComposing] = useState(false);
+  const [recovered, setRecovered] = useState<ImagePicker.ImagePickerAsset | 'error'>();
+  const pendingCamera = useRef<ReturnType<typeof ImagePicker.getPendingResultAsync> | null>(null);
   const [reduceMotion, setReduceMotion] = useState(true);
   const [loading, setLoading] = useState(true);
   const [feedError, setFeedError] = useState('');
@@ -36,7 +44,7 @@ export default function PostFeed({ client, userId, busy, error, onExit }: {
     setFeedError('');
     try {
       let query = client.from('posts')
-        .select('id, author_id, photo, body, created_at, post_likes(user_id)')
+        .select(postColumns)
         .order('created_at', { ascending: false })
         .order('id', { ascending: false })
         .limit(10);
@@ -56,6 +64,33 @@ export default function PostFeed({ client, userId, busy, error, onExit }: {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    let active = true;
+    function recoverCamera() {
+      const request = pendingCamera.current ??= ImagePicker.getPendingResultAsync();
+      void request.then(result => {
+        if (!active || !result) return;
+        if ('code' in result) {
+          setRecovered('error');
+          setComposing(true);
+        } else if (!result.canceled) {
+          setRecovered(result.assets[0] ?? 'error');
+          setComposing(true);
+        }
+      }).catch(() => {}).finally(() => {
+        if (pendingCamera.current === request) pendingCamera.current = null;
+      });
+    }
+    recoverCamera();
+    const subscription = AppState.addEventListener('change', state => {
+      if (state === 'active') recoverCamera();
+    });
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, []);
 
   async function mutate(task: () => Promise<void>, message: string) {
     if (operation.current) return;
@@ -84,25 +119,74 @@ export default function PostFeed({ client, userId, busy, error, onExit }: {
     };
   }, []);
 
+  function findPost(requestId: string) {
+    return client.from('posts').select(postColumns)
+      .eq('author_id', userId).eq('request_id', requestId).maybeSingle<Post>();
+  }
+
   async function addPost(photo: string, body: string, requestId: string) {
-    const write = await client.from('posts').upsert({ photo, body, request_id: requestId }, {
-      onConflict: 'author_id,request_id', ignoreDuplicates: true,
-    });
-    if (write.error) throw write.error;
-    const { data, error } = await client.from('posts').select('id, author_id, photo, body, created_at')
-      .eq('author_id', userId).eq('request_id', requestId).single();
-    if (error) throw error;
-    setPosts(current => [{ ...data, post_likes: [] }, ...current.filter(post => post.id !== data.id)]);
+    const existing = await findPost(requestId);
+    if (existing.error) throw existing.error;
+    let post = existing.data;
+    if (!post) {
+      const path = `${userId}/${requestId}.jpg`;
+      const bucket = client.storage.from(postPhotoBucket);
+      const upload = await bucket.upload(path, decode(photo), { contentType: 'image/jpeg', cacheControl: '0' });
+      if (upload.error) {
+        const { data: exists } = await bucket.exists(path);
+        if (!exists) throw upload.error;
+      }
+
+      const write = await client.from('posts').upsert({ photo_path: path, body, request_id: requestId }, {
+        onConflict: 'author_id,request_id', ignoreDuplicates: true,
+      });
+      if (write.error) throw write.error;
+      const saved = await findPost(requestId);
+      if (saved.error || !saved.data) throw saved.error ?? new Error('Post not found after write');
+      post = saved.data;
+    }
+
+    const savedPost = post;
+    setPosts(current => [savedPost, ...current.filter(item => item.id !== savedPost.id)]);
+    setRecovered(undefined);
     setComposing(false);
   }
 
-  function deletePost(id: string) {
+  async function closeComposer(abandonedRequestId?: string) {
+    if (abandonedRequestId) {
+      const existing = await findPost(abandonedRequestId);
+      if (existing.error) throw existing.error;
+      if (!existing.data) {
+        const path = `${userId}/${abandonedRequestId}.jpg`;
+        const bucket = client.storage.from(postPhotoBucket);
+        const removed = await bucket.remove([path]);
+        if (removed.error) throw removed.error;
+        if (!removed.data.length) {
+          const remaining = await bucket.exists(path);
+          if (remaining.data) {
+            const published = await findPost(abandonedRequestId);
+            if (published.error || !published.data) throw published.error ?? new Error('Draft photo still exists');
+          }
+        }
+      }
+    }
+    setRecovered(undefined);
+    setComposing(false);
+    void load();
+  }
+
+  function deletePost(post: Post) {
     Alert.alert('投稿を削除しますか？', 'この投稿が学内の一覧から消えます。', [
       { text: 'キャンセル', style: 'cancel' },
       { text: '削除する', style: 'destructive', onPress: () => void mutate(async () => {
-        const { error } = await client.from('posts').delete().eq('id', id).eq('author_id', userId);
+        const { error } = await client.from('posts').delete().eq('id', post.id).eq('author_id', userId);
         if (error) throw error;
-        setPosts(current => current.filter(post => post.id !== id));
+        setPosts(current => current.filter(item => item.id !== post.id));
+        if (post.photo_path) {
+          // shortcut: 削除後のファイルは本人以外から見えない。失敗分が増えたら管理側で回収する。
+          const removed = await client.storage.from(postPhotoBucket).remove([post.photo_path]).catch(() => null);
+          if (!removed || removed.error) setFeedError('投稿は削除しました。写真ファイルの後処理を確認できませんでした。');
+        }
       }, '投稿を削除できませんでした。') },
     ]);
   }
@@ -122,7 +206,9 @@ export default function PostFeed({ client, userId, busy, error, onExit }: {
     }, 'いいねを更新できませんでした。');
   }
 
-  if (composing) return <PostComposer onClose={() => setComposing(false)} onPost={addPost} />;
+  if (composing) {
+    return <PostComposer recovered={recovered} onPost={addPost} onClose={closeComposer} />;
+  }
 
   return (
     <View style={styles.screen}>
@@ -149,7 +235,14 @@ export default function PostFeed({ client, userId, busy, error, onExit }: {
           return (
             <View style={styles.post}>
               <View style={styles.photoFrame}>
-                <Image source={{ uri: `data:image/jpeg;base64,${item.photo}` }} style={styles.photo} resizeMode="contain" accessibilityLabel="投稿写真" />
+                {item.photo_path ? (
+                  <Image
+                    source={{ uri: postPhotoUrl(item.photo_path), headers: { Authorization: `Bearer ${accessToken}` } }}
+                    style={styles.photo}
+                    resizeMode="contain"
+                    accessibilityLabel="投稿写真"
+                  />
+                ) : <LegacyPostPhoto client={client} postId={item.id} />}
                 <Text style={styles.time}>{new Date(item.created_at).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}</Text>
               </View>
               <View style={styles.postBody}>
@@ -163,7 +256,7 @@ export default function PostFeed({ client, userId, busy, error, onExit }: {
                     onPress={() => toggleLike(item, liked)}
                   />
                   {item.author_id === userId && (
-                    <Action tone="danger" title="削除" disabled={busy || loading || mutating} onPress={() => deletePost(item.id)} />
+                    <Action tone="danger" title="削除" disabled={busy || loading || mutating} onPress={() => deletePost(item)} />
                   )}
                 </View>
               </View>
@@ -185,6 +278,23 @@ export default function PostFeed({ client, userId, busy, error, onExit }: {
         <Text style={styles.cameraLabel}>撮る</Text>
       </Pressable>
     </View>
+  );
+}
+
+function LegacyPostPhoto({ client, postId }: { client: SupabaseClient; postId: string }) {
+  const [photo, setPhoto] = useState<string>();
+  useEffect(() => {
+    let active = true;
+    void Promise.resolve(client.from('posts').select('photo').eq('id', postId).maybeSingle())
+      .then(({ data }) => {
+        if (active && data?.photo) setPhoto(data.photo);
+      }).catch(() => {});
+    return () => { active = false; };
+  }, [client, postId]);
+
+  return (
+    <Image source={photo ? { uri: `data:image/jpeg;base64,${photo}` } : undefined}
+      style={styles.photo} resizeMode="contain" accessibilityLabel="投稿写真" />
   );
 }
 

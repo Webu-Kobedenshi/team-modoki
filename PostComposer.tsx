@@ -6,8 +6,9 @@ import {
 } from 'react-native';
 import { Action, colors, typography } from './ui';
 
-export default function PostComposer({ onClose, onPost }: {
-  onClose: () => void;
+export default function PostComposer({ onClose, onPost, recovered }: {
+  onClose: (abandonedRequestId?: string) => Promise<void>;
+  recovered?: ImagePicker.ImagePickerAsset | 'error';
   onPost: (photo: string, body: string, requestId: string) => Promise<void>;
 }) {
   // shortcut: 下書きは画面内だけに保持し、再起動後の再開が必要になったら永続化する。
@@ -19,7 +20,8 @@ export default function PostComposer({ onClose, onPost }: {
   const submitted = useRef(false);
   const [requestId] = useState(() => `${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const [saving, setSaving] = useState(false);
-  const cameraOpened = useRef(false);
+  const [needsConfirmation, setNeedsConfirmation] = useState(false);
+  const cameraOpened = useRef(Boolean(recovered));
 
   const takePhoto = useCallback(async () => {
     setTakingPhoto(true);
@@ -53,16 +55,43 @@ export default function PostComposer({ onClose, onPost }: {
     void takePhoto();
   }, [takePhoto]);
 
+  useEffect(() => {
+    if (!recovered) return;
+    setTakingPhoto(false);
+    setSettingsRequired(false);
+    if (recovered !== 'error' && recovered.base64 && recovered.base64.length <= 1_400_000) {
+      setPhoto({ uri: recovered.uri, base64: recovered.base64 });
+      setError('');
+    } else {
+      setError('撮影結果を復元できませんでした。撮り直してください。');
+    }
+  }, [recovered]);
+
   const close = useCallback(() => {
     if (!photo && !body) {
-      onClose();
+      void onClose();
       return;
     }
-    Alert.alert('下書きを破棄しますか？', '撮影した写真と入力した文章が消えます。', [
-      { text: '編集を続ける', style: 'cancel' },
-      { text: '破棄する', style: 'destructive', onPress: onClose },
-    ]);
-  }, [body, onClose, photo]);
+    Alert.alert(
+      needsConfirmation ? '一覧に戻りますか？' : '下書きを破棄しますか？',
+      needsConfirmation ? '投稿結果を確認し、未投稿の写真は削除します。' : '撮影した写真と入力した文章が消えます。',
+      [
+        { text: 'キャンセル', style: 'cancel' },
+        { text: needsConfirmation ? '一覧に戻る' : '破棄する', style: 'destructive', onPress: async () => {
+          if (submitted.current) return;
+          submitted.current = true;
+          setSaving(true);
+          try {
+            await onClose(needsConfirmation ? requestId : undefined);
+          } catch {
+            setError('投稿の確認または写真の削除ができませんでした。通信を確認して、もう一度お試しください。');
+            submitted.current = false;
+            setSaving(false);
+          }
+        } },
+      ],
+    );
+  }, [body, needsConfirmation, onClose, photo, requestId]);
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -82,7 +111,8 @@ export default function PostComposer({ onClose, onPost }: {
     try {
       await onPost(photo.base64, caption, requestId);
     } catch {
-      setError('投稿結果を確認できませんでした。入力内容を保持しています。');
+      setNeedsConfirmation(true);
+      setError('投稿結果を確認できませんでした。同じ内容で再試行できます。');
       submitted.current = false;
       setSaving(false);
     }
@@ -104,7 +134,7 @@ export default function PostComposer({ onClose, onPost }: {
         <Action
           tone={photo ? 'secondary' : 'primary'}
           title={takingPhoto ? 'カメラを開いています…' : photo ? '撮り直す' : '写真を撮る'}
-          disabled={takingPhoto || saving}
+          disabled={takingPhoto || saving || needsConfirmation}
           onPress={takePhoto}
         />
         {error !== '' && <Text accessibilityRole="alert" style={typography.error}>{error}</Text>}
@@ -119,7 +149,7 @@ export default function PostComposer({ onClose, onPost }: {
             <TextInput
               accessibilityLabel="投稿文"
               multiline
-              editable={!saving}
+              editable={!saving && !needsConfirmation}
               maxLength={1000}
               onChangeText={setBody}
               placeholder="何を撮りましたか？"
@@ -133,7 +163,7 @@ export default function PostComposer({ onClose, onPost }: {
       {photo && (
         <View style={styles.footer}>
           <Text style={typography.note}>学校アカウントでログインした利用者に表示されます。</Text>
-          <Action title={saving ? '投稿中…' : '投稿する'} disabled={takingPhoto || saving || !caption} onPress={submit} />
+          <Action title={saving ? '投稿中…' : needsConfirmation ? '再試行' : '投稿する'} disabled={takingPhoto || saving || !caption} onPress={submit} />
         </View>
       )}
     </KeyboardAvoidingView>

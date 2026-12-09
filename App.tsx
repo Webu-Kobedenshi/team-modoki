@@ -1,4 +1,5 @@
 import { GoogleSignin, isErrorWithCode, isSuccessResponse, statusCodes } from '@react-native-google-signin/google-signin';
+import type { Session } from '@supabase/supabase-js';
 import { useEffect, useState } from 'react';
 import { Platform, ScrollView, StatusBar, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
@@ -42,14 +43,14 @@ export default function App() {
 }
 
 function SignInScreen() {
-  const [userId, setUserId] = useState<string>();
+  const [session, setSession] = useState<Session | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
     if (!supabase) return;
-    const { data } = supabase.auth.onAuthStateChange(event => {
-      if (event === 'SIGNED_OUT') setUserId(undefined);
+    const { data } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (event === 'SIGNED_OUT' || event === 'TOKEN_REFRESHED') setSession(nextSession);
     });
     return () => data.subscription.unsubscribe();
   }, []);
@@ -59,10 +60,10 @@ function SignInScreen() {
     setBusy(true);
     setError('');
     try {
-      if (userId) {
+      if (session) {
         const { error } = await supabase.auth.signOut({ scope: 'local' });
         if (error) throw error;
-        setUserId(undefined);
+        setSession(null);
         await GoogleSignin.signOut().catch(() => {});
         return;
       }
@@ -83,19 +84,22 @@ function SignInScreen() {
         return;
       }
       const { data, error } = await supabase.auth.signInWithIdToken({ provider: 'google', token });
-      if (error || !data.user) {
+      if (error || !data.session) {
         setError('学内SNSにログインできませんでした。通信と認証設定を確認してください。');
         return;
       }
-      setUserId(data.user.id);
+      setSession(data.session);
     } catch (error) {
-      setError(userId ? 'ログアウトできませんでした。もう一度お試しください。' : signInErrorMessage(error));
+      setError(session ? 'ログアウトできませんでした。もう一度お試しください。' : signInErrorMessage(error));
     } finally {
       setBusy(false);
     }
   }
 
-  if (userId && supabase) return <PostFeed client={supabase} userId={userId} busy={busy} error={error} onExit={updateSignIn} />;
+  if (session && supabase) {
+    return <PostFeed client={supabase} userId={session.user.id} accessToken={session.access_token}
+      busy={busy} error={error} onExit={updateSignIn} />;
+  }
 
   return (
     <ScrollView contentContainerStyle={styles.page}>
