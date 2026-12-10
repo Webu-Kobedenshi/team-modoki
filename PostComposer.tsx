@@ -4,12 +4,16 @@ import {
   Alert, BackHandler, Image, KeyboardAvoidingView, Linking, Platform, ScrollView,
   StyleSheet, Text, TextInput, View,
 } from 'react-native';
+import { launchCamera } from './camera';
+import { preparePhoto } from './photo';
 import { Action, colors, typography } from './ui';
 
-export default function PostComposer({ onClose, onPost, recovered }: {
+export default function PostComposer({ onClose, onPost, recovered, userId, cameraReady }: {
   onClose: (abandonedRequestId?: string) => Promise<void>;
   recovered?: ImagePicker.ImagePickerAsset | 'error';
   onPost: (photo: string, body: string, requestId: string) => Promise<void>;
+  userId: string;
+  cameraReady: boolean;
 }) {
   // shortcut: 下書きは画面内だけに保持し、再起動後の再開が必要になったら永続化する。
   const [photo, setPhoto] = useState<{ uri: string; base64: string }>();
@@ -34,37 +38,44 @@ export default function PostComposer({ onClose, onPost, recovered }: {
         setSettingsRequired(!permission.canAskAgain);
         return;
       }
-      const result = await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], base64: true, quality: 0.4 });
+      const result = await launchCamera(userId);
       if (result.canceled) return;
-      const { uri, base64 } = result.assets[0];
-      if (!base64 || base64.length > 1_400_000) {
+      const asset = result.assets[0];
+      if (!asset) throw new Error('Camera returned no image');
+      try {
+        setPhoto(await preparePhoto(asset.uri, asset.width, asset.height));
+      } catch {
         setError('写真を送信できるサイズにできませんでした。撮り直してください。');
-        return;
       }
-      setPhoto({ uri, base64 });
     } catch {
       setError('カメラを開けませんでした。もう一度お試しください。');
     } finally {
       setTakingPhoto(false);
     }
-  }, []);
+  }, [userId]);
 
   useEffect(() => {
-    if (cameraOpened.current) return;
+    if (cameraOpened.current || !cameraReady) return;
     cameraOpened.current = true;
     void takePhoto();
-  }, [takePhoto]);
+  }, [cameraReady, takePhoto]);
 
   useEffect(() => {
     if (!recovered) return;
-    setTakingPhoto(false);
     setSettingsRequired(false);
-    if (recovered !== 'error' && recovered.base64 && recovered.base64.length <= 1_400_000) {
-      setPhoto({ uri: recovered.uri, base64: recovered.base64 });
-      setError('');
-    } else {
+    if (recovered === 'error') {
+      setTakingPhoto(false);
       setError('撮影結果を復元できませんでした。撮り直してください。');
+      return;
     }
+    let active = true;
+    setTakingPhoto(true);
+    void preparePhoto(recovered.uri, recovered.width, recovered.height).then(result => {
+      if (active) { setPhoto(result); setError(''); }
+    }).catch(() => {
+      if (active) setError('撮影結果を復元できませんでした。撮り直してください。');
+    }).finally(() => { if (active) setTakingPhoto(false); });
+    return () => { active = false; };
   }, [recovered]);
 
   const close = useCallback(() => {
@@ -125,7 +136,7 @@ export default function PostComposer({ onClose, onPost, recovered }: {
         <Action
           tone="secondary"
           title="一覧に戻る"
-          disabled={takingPhoto || saving}
+          disabled={takingPhoto || saving || !cameraReady}
           onPress={close}
         />
       </View>
@@ -134,7 +145,7 @@ export default function PostComposer({ onClose, onPost, recovered }: {
         <Action
           tone={photo ? 'secondary' : 'primary'}
           title={takingPhoto ? 'カメラを開いています…' : photo ? '撮り直す' : '写真を撮る'}
-          disabled={takingPhoto || saving || needsConfirmation}
+          disabled={takingPhoto || saving || needsConfirmation || !cameraReady}
           onPress={takePhoto}
         />
         {error !== '' && <Text accessibilityRole="alert" style={typography.error}>{error}</Text>}

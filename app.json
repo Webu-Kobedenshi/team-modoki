@@ -10,7 +10,8 @@
           "photosPermission": false,
           "microphonePermission": false
         }
-      ]
+      ],
+      "expo-secure-store"
     ],
     "android": {
       "package": "jp.kobedenshi.webu.teammodoki"

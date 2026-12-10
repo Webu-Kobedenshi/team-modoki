@@ -1,17 +1,19 @@
 import { decode } from 'base64-arraybuffer';
-import * as ImagePicker from 'expo-image-picker';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import type { ImagePickerAsset } from 'expo-image-picker';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AccessibilityInfo, Alert, Animated, AppState, FlatList, Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import PostComposer from './PostComposer';
+import { recoverCamera } from './camera';
 import { postPhotoBucket, postPhotoUrl } from './supabase';
 import { Action, colors, typography } from './ui';
 
-const postColumns = 'id, author_id, photo_path, body, created_at, post_likes(user_id)';
+const postColumns = 'id, author_id, request_id, photo_path, body, created_at, post_likes(user_id)';
 
 type Post = {
   id: string;
   author_id: string;
+  request_id: string;
   photo_path: string | null;
   body: string;
   created_at: string;
@@ -28,8 +30,8 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
 }) {
   const [posts, setPosts] = useState<Post[]>([]);
   const [composing, setComposing] = useState(false);
-  const [recovered, setRecovered] = useState<ImagePicker.ImagePickerAsset | 'error'>();
-  const pendingCamera = useRef<ReturnType<typeof ImagePicker.getPendingResultAsync> | null>(null);
+  const [recovered, setRecovered] = useState<ImagePickerAsset | 'error'>();
+  const [cameraRecoverySettled, setCameraRecoverySettled] = useState(false);
   const [reduceMotion, setReduceMotion] = useState(true);
   const [loading, setLoading] = useState(true);
   const [feedError, setFeedError] = useState('');
@@ -67,30 +69,32 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
 
   useEffect(() => {
     let active = true;
-    function recoverCamera() {
-      const request = pendingCamera.current ??= ImagePicker.getPendingResultAsync();
-      void request.then(result => {
-        if (!active || !result) return;
-        if ('code' in result) {
-          setRecovered('error');
-          setComposing(true);
-        } else if (!result.canceled) {
-          setRecovered(result.assets[0] ?? 'error');
+    let recovering = false;
+    async function recoverPendingPhoto() {
+      if (recovering) return;
+      recovering = true;
+      try {
+        const photo = await recoverCamera(userId);
+        if (active && photo) {
+          setRecovered(photo);
           setComposing(true);
         }
-      }).catch(() => {}).finally(() => {
-        if (pendingCamera.current === request) pendingCamera.current = null;
-      });
+      } catch {
+        // Fail closed: an unreadable owner marker cannot authorize a recovered image.
+      } finally {
+        recovering = false;
+        if (active) setCameraRecoverySettled(true);
+      }
     }
-    recoverCamera();
+    void recoverPendingPhoto();
     const subscription = AppState.addEventListener('change', state => {
-      if (state === 'active') recoverCamera();
+      if (state === 'active') void recoverPendingPhoto();
     });
     return () => {
       active = false;
       subscription.remove();
     };
-  }, []);
+  }, [userId]);
 
   async function mutate(task: () => Promise<void>, message: string) {
     if (operation.current) return;
@@ -154,19 +158,18 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
 
   async function closeComposer(abandonedRequestId?: string) {
     if (abandonedRequestId) {
-      const existing = await findPost(abandonedRequestId);
-      if (existing.error) throw existing.error;
-      if (!existing.data) {
+      const abandonment = await client.rpc('abandon_post_request', { request: abandonedRequestId });
+      if (abandonment.error || !['cancelled', 'published'].includes(abandonment.data ?? '')) {
+        throw abandonment.error ?? new Error('Post cancellation was not confirmed');
+      }
+      if (abandonment.data === 'cancelled') {
         const path = `${userId}/${abandonedRequestId}.jpg`;
         const bucket = client.storage.from(postPhotoBucket);
         const removed = await bucket.remove([path]);
         if (removed.error) throw removed.error;
         if (!removed.data.length) {
           const remaining = await bucket.exists(path);
-          if (remaining.data) {
-            const published = await findPost(abandonedRequestId);
-            if (published.error || !published.data) throw published.error ?? new Error('Draft photo still exists');
-          }
+          if (remaining.data) throw new Error('Draft photo still exists');
         }
       }
     }
@@ -183,7 +186,11 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
         if (error) throw error;
         setPosts(current => current.filter(item => item.id !== post.id));
         if (post.photo_path) {
-          // shortcut: 削除後のファイルは本人以外から見えない。失敗分が増えたら管理側で回収する。
+          const cancellation = await client.rpc('abandon_post_request', { request: post.request_id });
+          if (cancellation.error || cancellation.data !== 'cancelled') {
+            setFeedError('投稿は削除しました。写真ファイルの後処理を確認できませんでした。');
+            return;
+          }
           const removed = await client.storage.from(postPhotoBucket).remove([post.photo_path]).catch(() => null);
           if (!removed || removed.error) setFeedError('投稿は削除しました。写真ファイルの後処理を確認できませんでした。');
         }
@@ -207,7 +214,7 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
   }
 
   if (composing) {
-    return <PostComposer recovered={recovered} onPost={addPost} onClose={closeComposer} />;
+    return <PostComposer recovered={recovered} onPost={addPost} onClose={closeComposer} userId={userId} cameraReady={cameraRecoverySettled} />;
   }
 
   return (
