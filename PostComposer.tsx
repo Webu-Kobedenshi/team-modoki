@@ -1,7 +1,7 @@
 import * as ImagePicker from 'expo-image-picker';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Alert, BackHandler, Image, KeyboardAvoidingView, Linking, Platform, ScrollView,
+  Alert, BackHandler, Image, KeyboardAvoidingView, Linking, ScrollView,
   StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { launchCamera } from './camera';
@@ -130,7 +130,7 @@ export default function PostComposer({ onClose, onPost, recovered, userId, camer
   }
 
   return (
-    <KeyboardAvoidingView style={styles.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+    <KeyboardAvoidingView style={styles.screen} behavior="padding">
       <View style={styles.header}>
         <Text accessibilityRole="header" style={typography.title}>投稿を作成</Text>
         <Action
