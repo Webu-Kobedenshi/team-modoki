@@ -1,7 +1,7 @@
 import { GoogleSignin, isErrorWithCode, isSuccessResponse, statusCodes } from '@react-native-google-signin/google-signin';
 import type { Session } from '@supabase/supabase-js';
 import { useEffect, useRef, useState } from 'react';
-import { Platform, ScrollView, StatusBar, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Platform, ScrollView, StatusBar, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import PostFeed from './PostFeed';
 import { supabase } from './supabase';
@@ -43,7 +43,7 @@ export default function App() {
 }
 
 function SignInScreen() {
-  const [session, setSession] = useState<Session | null>(null);
+  const [session, setSession] = useState<Session | null | undefined>(supabase ? undefined : null);
   const localSignOutConfirmed = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -52,7 +52,12 @@ function SignInScreen() {
     if (!supabase) return;
     const { data } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (event === 'SIGNED_OUT') localSignOutConfirmed.current = true;
-      if (event === 'SIGNED_OUT' || event === 'TOKEN_REFRESHED') setSession(nextSession);
+      if (event === 'TOKEN_REFRESHED') {
+        setSession(current => current && nextSession?.user.id === current.user.id ? nextSession : current);
+      }
+      if (event === 'INITIAL_SESSION' || event === 'SIGNED_IN' || event === 'SIGNED_OUT') {
+        setSession(nextSession);
+      }
     });
     return () => data.subscription.unsubscribe();
   }, []);
@@ -106,8 +111,12 @@ function SignInScreen() {
     }
   }
 
+  if (session === undefined) {
+    return <ActivityIndicator accessibilityLabel="ログイン状態を確認中" color={colors.accent} style={styles.loading} />;
+  }
+
   if (session && supabase) {
-    return <PostFeed client={supabase} userId={session.user.id} accessToken={session.access_token}
+    return <PostFeed key={session.user.id} client={supabase} userId={session.user.id} accessToken={session.access_token}
       busy={busy} error={error} onExit={updateSignIn} />;
   }
 
@@ -133,6 +142,7 @@ function SignInScreen() {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
+  loading: { flex: 1 },
   page: { flexGrow: 1, justifyContent: 'center', padding: 24, gap: 36, width: '100%', maxWidth: 520, alignSelf: 'center' },
   intro: { gap: 8 },
   heading: { color: colors.accent, fontSize: 40, lineHeight: 48, fontWeight: '900', letterSpacing: -1.5 },
