@@ -1,6 +1,6 @@
 import { GoogleSignin, isErrorWithCode, isSuccessResponse, statusCodes } from '@react-native-google-signin/google-signin';
 import type { Session } from '@supabase/supabase-js';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Platform, ScrollView, StatusBar, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import PostFeed from './PostFeed';
@@ -44,12 +44,14 @@ export default function App() {
 
 function SignInScreen() {
   const [session, setSession] = useState<Session | null>(null);
+  const localSignOutConfirmed = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
     if (!supabase) return;
     const { data } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (event === 'SIGNED_OUT') localSignOutConfirmed.current = true;
       if (event === 'SIGNED_OUT' || event === 'TOKEN_REFRESHED') setSession(nextSession);
     });
     return () => data.subscription.unsubscribe();
@@ -61,10 +63,18 @@ function SignInScreen() {
     setError('');
     try {
       if (session) {
-        const { error } = await supabase.auth.signOut({ scope: 'local' });
-        if (error) throw error;
-        setSession(null);
-        await GoogleSignin.signOut().catch(() => {});
+        localSignOutConfirmed.current = false;
+        try {
+          const { error } = await supabase.auth.signOut({ scope: 'local' });
+          if (error) throw error;
+          setSession(null);
+        } catch {
+          if (!localSignOutConfirmed.current) {
+            setError('ログアウトできませんでした。もう一度お試しください。');
+          }
+        } finally {
+          await GoogleSignin.signOut().catch(() => {});
+        }
         return;
       }
 
@@ -90,7 +100,7 @@ function SignInScreen() {
       }
       setSession(data.session);
     } catch (error) {
-      setError(session ? 'ログアウトできませんでした。もう一度お試しください。' : signInErrorMessage(error));
+      setError(signInErrorMessage(error));
     } finally {
       setBusy(false);
     }
