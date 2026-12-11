@@ -85,7 +85,7 @@ export default function PostComposer({ onClose, onPost, recovered, userId, camer
     }
     Alert.alert(
       needsConfirmation ? '一覧に戻りますか？' : '下書きを破棄しますか？',
-      needsConfirmation ? '投稿結果を確認し、未投稿の写真は削除します。' : '撮影した写真と入力した文章が消えます。',
+      needsConfirmation ? '通信が戻ったら投稿結果を確認し、未投稿の写真を削除します。' : '撮影した写真と入力した文章が消えます。',
       [
         { text: 'キャンセル', style: 'cancel' },
         { text: needsConfirmation ? '一覧に戻る' : '破棄する', style: 'destructive', onPress: async () => {
@@ -95,7 +95,7 @@ export default function PostComposer({ onClose, onPost, recovered, userId, camer
           try {
             await onClose(needsConfirmation ? requestId : undefined);
           } catch {
-            setError('投稿の確認または写真の削除ができませんでした。通信を確認して、もう一度お試しください。');
+            setError('後処理の予約を端末に保存できませんでした。もう一度お試しください。');
             submitted.current = false;
             setSaving(false);
           }

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AccessibilityInfo, Alert, Animated, AppState, FlatList, Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import PostComposer from './PostComposer';
 import { recoverCamera } from './camera';
+import { enqueuePostCancellation, processPostCancellations } from './post-cancellations';
 import { postPhotoBucket, postPhotoUrl } from './supabase';
 import { Action, colors, typography } from './ui';
 
@@ -39,7 +40,12 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
   const [mutating, setMutating] = useState(false);
   const operation = useRef(false);
 
+  const retryCancellations = useCallback(() => {
+    void processPostCancellations(client, userId).catch(() => {});
+  }, [client, userId]);
+
   const load = useCallback(async (last?: Post) => {
+    retryCancellations();
     if (operation.current) return;
     operation.current = true;
     setLoading(true);
@@ -61,11 +67,21 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
       operation.current = false;
       setLoading(false);
     }
-  }, [client]);
+  }, [client, retryCancellations]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', state => {
+      if (state === 'active') retryCancellations();
+    });
+    const timer = setInterval(() => {
+      if (AppState.currentState === 'active') retryCancellations();
+    }, 30_000);
+    return () => { subscription.remove(); clearInterval(timer); };
+  }, [retryCancellations]);
 
   useEffect(() => {
     let active = true;
@@ -158,20 +174,7 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
 
   async function closeComposer(abandonedRequestId?: string) {
     if (abandonedRequestId) {
-      const abandonment = await client.rpc('abandon_post_request', { request: abandonedRequestId });
-      if (abandonment.error || !['cancelled', 'published'].includes(abandonment.data ?? '')) {
-        throw abandonment.error ?? new Error('Post cancellation was not confirmed');
-      }
-      if (abandonment.data === 'cancelled') {
-        const path = `${userId}/${abandonedRequestId}.jpg`;
-        const bucket = client.storage.from(postPhotoBucket);
-        const removed = await bucket.remove([path]);
-        if (removed.error) throw removed.error;
-        if (!removed.data.length) {
-          const remaining = await bucket.exists(path);
-          if (remaining.data) throw new Error('Draft photo still exists');
-        }
-      }
+      await enqueuePostCancellation(userId, abandonedRequestId);
     }
     setRecovered(undefined);
     setComposing(false);
