@@ -39,6 +39,7 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
   const [hasMore, setHasMore] = useState(false);
   const [mutating, setMutating] = useState(false);
   const operation = useRef(false);
+  const postsSavedDuringLoad = useRef<Map<string, Post> | null>(null);
 
   const retryCancellations = useCallback(() => {
     void processPostCancellations(client, userId).catch(() => {});
@@ -48,6 +49,8 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
     retryCancellations();
     if (operation.current) return;
     operation.current = true;
+    const savedDuringLoad = new Map<string, Post>();
+    postsSavedDuringLoad.current = savedDuringLoad;
     setLoading(true);
     setFeedError('');
     try {
@@ -60,10 +63,20 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
       const { data, error } = await query.returns<Post[]>();
       if (error) throw error;
       setHasMore(data.length === 10);
-      setPosts(current => last ? [...current, ...data] : data);
+      if (last) {
+        setPosts(current => {
+          const currentIds = new Set(current.map(post => post.id));
+          return [...current, ...data.filter(post => !currentIds.has(post.id))];
+        });
+      } else {
+        const loadedIds = new Set(data.map(post => post.id));
+        const savedPosts = [...savedDuringLoad.values()].reverse();
+        setPosts([...savedPosts.filter(post => !loadedIds.has(post.id)), ...data]);
+      }
     } catch {
       setFeedError('投稿一覧を更新できませんでした。もう一度お試しください。');
     } finally {
+      postsSavedDuringLoad.current = null;
       operation.current = false;
       setLoading(false);
     }
@@ -167,6 +180,7 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
     }
 
     const savedPost = post;
+    postsSavedDuringLoad.current?.set(savedPost.id, savedPost);
     setPosts(current => [savedPost, ...current.filter(item => item.id !== savedPost.id)]);
     setRecovered(undefined);
     setComposing(false);
