@@ -6,6 +6,7 @@ import {
 } from 'react-native';
 import { launchCamera } from './camera';
 import { preparePhoto } from './photo';
+import { activatePostRequest } from './post-cancellations';
 import { Action, colors, typography } from './ui';
 
 export default function PostComposer({ onClose, onPost, recovered, userId, cameraReady }: {
@@ -26,6 +27,8 @@ export default function PostComposer({ onClose, onPost, recovered, userId, camer
   const [saving, setSaving] = useState(false);
   const [needsConfirmation, setNeedsConfirmation] = useState(false);
   const cameraOpened = useRef(Boolean(recovered));
+
+  useEffect(() => activatePostRequest(userId, requestId), [requestId, userId]);
 
   const takePhoto = useCallback(async () => {
     setTakingPhoto(true);

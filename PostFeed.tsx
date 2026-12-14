@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AccessibilityInfo, Alert, Animated, AppState, FlatList, Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import PostComposer from './PostComposer';
 import { recoverCamera } from './camera';
-import { enqueuePostCancellation, processPostCancellations } from './post-cancellations';
+import { completePostRequest, enqueuePostCancellation, enqueuePostDeletion, pendingPostDeletions, processPostCancellations } from './post-cancellations';
 import { postPhotoBucket, postPhotoUrl } from './supabase';
 import { Action, colors, typography } from './ui';
 
@@ -36,7 +36,7 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
   const [reduceMotion, setReduceMotion] = useState(true);
   const [loading, setLoading] = useState(true);
   const [feedError, setFeedError] = useState('');
-  const [hasMore, setHasMore] = useState(false);
+  const [nextPageAfter, setNextPageAfter] = useState<Post>();
   const [mutating, setMutating] = useState(false);
   const operation = useRef(false);
   const refreshRequested = useRef(false);
@@ -56,6 +56,7 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
     setLoading(true);
     if (!preserveError) setFeedError('');
     try {
+      const pendingDeletions = await pendingPostDeletions(userId).catch(() => new Set<string>());
       let query = client.from('posts')
         .select(postColumns)
         .order('created_at', { ascending: false })
@@ -64,16 +65,17 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
       if (last) query = query.or(`created_at.lt.${last.created_at},and(created_at.eq.${last.created_at},id.lt.${last.id})`);
       const { data, error } = await query.returns<Post[]>();
       if (error) throw error;
-      setHasMore(data.length === 10);
+      const visiblePosts = data.filter(post => post.author_id !== userId || !pendingDeletions.has(post.request_id));
+      setNextPageAfter(data.length === 10 ? data.at(-1) : undefined);
       if (last) {
         setPosts(current => {
           const currentIds = new Set(current.map(post => post.id));
-          return [...current, ...data.filter(post => !currentIds.has(post.id))];
+          return [...current, ...visiblePosts.filter(post => !currentIds.has(post.id))];
         });
       } else {
-        const loadedIds = new Set(data.map(post => post.id));
+        const loadedIds = new Set(visiblePosts.map(post => post.id));
         const savedPosts = [...savedDuringLoad.values()].reverse();
-        setPosts([...savedPosts.filter(post => !loadedIds.has(post.id)), ...data]);
+        setPosts([...savedPosts.filter(post => !loadedIds.has(post.id)), ...visiblePosts]);
       }
     } catch {
       setFeedError('投稿一覧を更新できませんでした。もう一度お試しください。');
@@ -83,7 +85,7 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
       if (refreshRequested.current) void load();
       else setLoading(false);
     }
-  }, [client, retryCancellations]);
+  }, [client, retryCancellations, userId]);
 
   useEffect(() => {
     void load();
@@ -169,6 +171,7 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
   }
 
   async function addPost(photo: string, body: string, requestId: string) {
+    await enqueuePostCancellation(userId, requestId);
     const existing = await findPost(requestId);
     if (existing.error) throw existing.error;
     let post = existing.data;
@@ -191,6 +194,7 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
     }
 
     const savedPost = post;
+    await completePostRequest(userId, requestId).catch(() => {});
     postsSavedDuringLoad.current?.set(savedPost.id, savedPost);
     setPosts(current => [savedPost, ...current.filter(item => item.id !== savedPost.id)]);
     setRecovered(undefined);
@@ -207,21 +211,12 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
   }
 
   function deletePost(post: Post) {
-    Alert.alert('投稿を削除しますか？', 'この投稿が学内の一覧から消えます。', [
+    Alert.alert('投稿を削除しますか？', '通信できない場合は、接続が戻ってから学内の一覧から削除します。', [
       { text: 'キャンセル', style: 'cancel' },
       { text: '削除する', style: 'destructive', onPress: () => void mutate(async () => {
-        const { error } = await client.from('posts').delete().eq('id', post.id).eq('author_id', userId);
-        if (error) throw error;
+        await enqueuePostDeletion(userId, post.request_id);
         setPosts(current => current.filter(item => item.id !== post.id));
-        if (post.photo_path) {
-          const cancellation = await client.rpc('abandon_post_request', { request: post.request_id });
-          if (cancellation.error || cancellation.data !== 'cancelled') {
-            setFeedError('投稿は削除しました。写真ファイルの後処理を確認できませんでした。');
-            return;
-          }
-          const removed = await client.storage.from(postPhotoBucket).remove([post.photo_path]).catch(() => null);
-          if (!removed || removed.error) setFeedError('投稿は削除しました。写真ファイルの後処理を確認できませんでした。');
-        }
+        await processPostCancellations(client, userId);
       }, '投稿を削除できませんでした。') },
     ]);
   }
@@ -256,10 +251,10 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
         data={posts}
         refreshing={loading}
         onRefresh={refresh}
-        ListFooterComponent={hasMore ? <Action tone="secondary" title="以前の投稿を表示" disabled={loading || mutating} onPress={() => void load(posts.at(-1))} /> : undefined}
+        ListFooterComponent={nextPageAfter ? <Action tone="secondary" title="以前の投稿を表示" disabled={loading || mutating} onPress={() => void load(nextPageAfter)} /> : undefined}
         keyExtractor={post => String(post.id)}
         contentContainerStyle={styles.list}
-        ListEmptyComponent={loading || feedError ? undefined :
+        ListEmptyComponent={loading || feedError || nextPageAfter ? undefined :
           <View style={styles.empty}>
             <Text style={styles.emptyTitle}>まだ投稿がありません</Text>
             <Text style={typography.note}>下のカメラから写真を撮って投稿できます。</Text>
