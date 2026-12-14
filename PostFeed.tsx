@@ -39,20 +39,22 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
   const [hasMore, setHasMore] = useState(false);
   const [mutating, setMutating] = useState(false);
   const operation = useRef(false);
+  const refreshRequested = useRef(false);
   const postsSavedDuringLoad = useRef<Map<string, Post> | null>(null);
 
   const retryCancellations = useCallback(() => {
     void processPostCancellations(client, userId).catch(() => {});
   }, [client, userId]);
 
-  const load = useCallback(async (last?: Post) => {
+  const load = useCallback(async function load(last?: Post, preserveError = false) {
     retryCancellations();
     if (operation.current) return;
     operation.current = true;
+    refreshRequested.current = false;
     const savedDuringLoad = new Map<string, Post>();
     postsSavedDuringLoad.current = savedDuringLoad;
     setLoading(true);
-    setFeedError('');
+    if (!preserveError) setFeedError('');
     try {
       let query = client.from('posts')
         .select(postColumns)
@@ -78,13 +80,21 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
     } finally {
       postsSavedDuringLoad.current = null;
       operation.current = false;
-      setLoading(false);
+      if (refreshRequested.current) void load();
+      else setLoading(false);
     }
   }, [client, retryCancellations]);
 
   useEffect(() => {
     void load();
+    return () => { refreshRequested.current = false; };
   }, [load]);
+
+  function refresh() {
+    refreshRequested.current = true;
+    setLoading(true);
+    void load();
+  }
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', state => {
@@ -137,6 +147,7 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
     } finally {
       operation.current = false;
       setMutating(false);
+      if (refreshRequested.current) void load(undefined, true);
     }
   }
 
@@ -244,7 +255,7 @@ export default function PostFeed({ client, userId, accessToken, busy, error, onE
       <FlatList
         data={posts}
         refreshing={loading}
-        onRefresh={() => void load()}
+        onRefresh={refresh}
         ListFooterComponent={hasMore ? <Action tone="secondary" title="以前の投稿を表示" disabled={loading || mutating} onPress={() => void load(posts.at(-1))} /> : undefined}
         keyExtractor={post => String(post.id)}
         contentContainerStyle={styles.list}
