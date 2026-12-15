@@ -1,0 +1,25 @@
+{
+  "expo": {
+    "name": "team-modoki",
+    "slug": "team-modoki",
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "投稿に添える写真を撮影するため、カメラを使用します。",
+          "photosPermission": false,
+          "microphonePermission": false
+        }
+      ],
+      "expo-secure-store"
+    ],
+    "android": {
+      "package": "jp.kobedenshi.webu.teammodoki"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "809e7349-0cd6-4d37-bf7f-e91f90a2309d"
+      }
+    }
+  }
+}
